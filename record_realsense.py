@@ -37,17 +37,23 @@ except ImportError:
 
 # -----------------------------
 # 지원 해상도 / FPS 옵션
-# (RealSense 모델에 따라 지원되지 않는 조합이 있을 수 있습니다)
+# ZED 레코더와 동일하게, 실제 장치가 지원하지 않는 조합이라도 우선 선택은
+# 가능하게 해두고, 스트림 시작 시점에 연결된 장치가 실제로 지원하는 조합 중
+# 가장 가까운 값으로 자동 조정한다 (아래 _list_stream_profiles / 참고).
 # -----------------------------
 RESOLUTION_OPTIONS = [
     "1920x1080",
     "1280x720",
+    "960x540",
     "848x480",
     "640x480",
     "640x360",
+    "480x270",
     "424x240",
+    "320x240",
+    "320x180",
 ]
-FPS_OPTIONS = ["30", "15", "6"]
+FPS_OPTIONS = ["90", "60", "30", "15", "6"]
 
 
 class RealSenseApp:
@@ -159,6 +165,17 @@ class RealSenseApp:
         self.exposure_value_label = ttk.Label(control_frame, text="-")
         self.exposure_value_label.grid(row=1, column=5, padx=5, pady=(8, 0), sticky="w")
 
+        exposure_btn_frame = ttk.Frame(control_frame)
+        exposure_btn_frame.grid(row=1, column=6, padx=5, pady=(8, 0), sticky="w")
+        self.exposure_nudge_buttons = []
+        for label, delta in [("-10", -10), ("-1", -1), ("+1", 1), ("+10", 10)]:
+            btn = ttk.Button(
+                exposure_btn_frame, text=label, width=4, state="disabled",
+                command=lambda d=delta: self.nudge_exposure(d)
+            )
+            btn.pack(side=tk.LEFT, padx=2)
+            self.exposure_nudge_buttons.append(btn)
+
         # 두번째 줄: 저장 경로 + 녹화 버튼
         save_frame = ttk.Frame(self.root, padding=(10, 0))
         save_frame.pack(side=tk.TOP, fill=tk.X)
@@ -221,6 +238,38 @@ class RealSenseApp:
             self.save_dir_var.set(folder)
 
     # -----------------------------
+    # 지원 해상도/FPS 조회 & 자동 조정
+    # -----------------------------
+    @staticmethod
+    def _list_stream_profiles(device, stream_type, fmt):
+        """연결된 장치가 실제로 지원하는 (width, height, fps) 조합 목록을 반환한다."""
+        profiles = set()
+        for sensor in device.query_sensors():
+            for sp in sensor.get_stream_profiles():
+                if sp.stream_type() != stream_type or sp.format() != fmt:
+                    continue
+                try:
+                    vsp = sp.as_video_stream_profile()
+                except Exception:
+                    continue
+                profiles.add((vsp.width(), vsp.height(), int(round(sp.fps()))))
+        return sorted(profiles)
+
+    @staticmethod
+    def _closest_stream_profile(profiles, width, height, fps):
+        """요청한 조합이 없으면 해상도(우선) -> FPS(차선) 순으로 가장 가까운 조합을 찾는다."""
+        if not profiles:
+            return None
+        if (width, height, fps) in profiles:
+            return (width, height, fps)
+
+        def score(p):
+            w, h, f = p
+            return (abs(w - width) + abs(h - height), abs(f - fps))
+
+        return min(profiles, key=score)
+
+    # -----------------------------
     # 스트림 시작 / 정지
     # -----------------------------
     def start_stream(self):
@@ -233,18 +282,37 @@ class RealSenseApp:
 
         res_str = self.resolution_var.get()
         try:
-            width, height = map(int, res_str.split("x"))
-            fps = int(self.fps_var.get())
+            req_width, req_height = map(int, res_str.split("x"))
+            req_fps = int(self.fps_var.get())
         except ValueError:
             messagebox.showerror("오류", "해상도/FPS 값이 올바르지 않습니다.")
             return
 
         try:
+            devices = rs.context().query_devices()
+            if len(devices) == 0:
+                raise RuntimeError("연결된 RealSense 장치를 찾을 수 없습니다.")
+            device = devices[0]
+
+            # 요청한 해상도/FPS 조합이 실제로 지원되지 않으면, ZED 레코더와 동일하게
+            # 장치가 지원하는 조합 중 가장 가까운 값으로 자동 조정해서 연다.
+            color_profiles = self._list_stream_profiles(device, rs.stream.color, rs.format.bgr8)
+            color_choice = self._closest_stream_profile(color_profiles, req_width, req_height, req_fps)
+            if color_choice is None:
+                raise RuntimeError("지원되는 컬러 스트림 조합을 찾을 수 없습니다.")
+            width, height, fps = color_choice
+
+            depth_choice = None
+            if self.show_depth_var.get():
+                depth_profiles = self._list_stream_profiles(device, rs.stream.depth, rs.format.z16)
+                depth_choice = self._closest_stream_profile(depth_profiles, width, height, fps)
+
             self.pipeline = rs.pipeline()
             self.config = rs.config()
             self.config.enable_stream(rs.stream.color, width, height, rs.format.bgr8, fps)
-            if self.show_depth_var.get():
-                self.config.enable_stream(rs.stream.depth, width, height, rs.format.z16, fps)
+            if depth_choice is not None:
+                d_width, d_height, d_fps = depth_choice
+                self.config.enable_stream(rs.stream.depth, d_width, d_height, rs.format.z16, d_fps)
 
             profile = self.pipeline.start(self.config)
         except Exception as e:
@@ -252,11 +320,17 @@ class RealSenseApp:
                 "스트림 시작 실패",
                 f"해당 해상도/FPS 조합이 카메라에서 지원되지 않을 수 있습니다.\n\n오류: {e}",
             )
+            if self.pipeline is not None:
+                try:
+                    self.pipeline.stop()
+                except Exception:
+                    pass
             self.pipeline = None
             return
 
         self.streaming = True
         self.stop_event.clear()
+        self.requested_width, self.requested_height, self.requested_fps = req_width, req_height, req_fps
         self.width, self.height, self.fps = width, height, fps
 
         self._init_exposure_control(profile)
@@ -271,11 +345,30 @@ class RealSenseApp:
         self.resolution_combo.config(state="disabled")
         self.fps_combo.config(state="disabled")
         self.depth_check.config(state="disabled")
-        self.status_var.set(f"스트리밍 중... ({width}x{height} @ {fps}fps)")
+        note = (
+            ""
+            if (width, height, fps) == (req_width, req_height, req_fps)
+            else f" (요청 {req_width}x{req_height}@{req_fps}fps 미지원 -> 자동 조정됨)"
+        )
+        self.status_var.set(f"스트리밍 중... ({width}x{height} @ {fps}fps){note}")
 
     # -----------------------------
     # 노출(Exposure) 제어
     # -----------------------------
+    def _set_exposure_controls_state(self, enabled):
+        state = "normal" if enabled else "disabled"
+        self.exposure_scale.config(state=state)
+        for btn in self.exposure_nudge_buttons:
+            btn.config(state=state)
+
+    def nudge_exposure(self, delta):
+        if self.color_sensor is None or self.auto_exposure_var.get():
+            return
+        new_value = self.exposure_var.get() + delta
+        new_value = min(max(new_value, float(self.exposure_scale.cget("from"))), float(self.exposure_scale.cget("to")))
+        self.exposure_var.set(new_value)
+        self.on_exposure_change(new_value)
+
     def _init_exposure_control(self, profile):
         self.color_sensor = None
         try:
@@ -285,7 +378,7 @@ class RealSenseApp:
 
         if self.color_sensor is None:
             self.auto_exposure_check.config(state="disabled")
-            self.exposure_scale.config(state="disabled")
+            self._set_exposure_controls_state(False)
             self.exposure_value_label.config(text="지원 안됨")
             return
 
@@ -313,7 +406,7 @@ class RealSenseApp:
             pass
 
         self.auto_exposure_check.config(state="normal")
-        self.exposure_scale.config(state="normal" if not is_auto else "disabled")
+        self._set_exposure_controls_state(not is_auto)
 
     def on_auto_exposure_toggle(self):
         if self.color_sensor is None:
@@ -326,9 +419,9 @@ class RealSenseApp:
             return
 
         if is_auto:
-            self.exposure_scale.config(state="disabled")
+            self._set_exposure_controls_state(False)
         else:
-            self.exposure_scale.config(state="normal")
+            self._set_exposure_controls_state(True)
             try:
                 current_exposure = self.color_sensor.get_option(rs.option.exposure)
                 self._updating_exposure_ui = True
@@ -384,7 +477,7 @@ class RealSenseApp:
 
         self.color_sensor = None
         self.auto_exposure_check.config(state="disabled")
-        self.exposure_scale.config(state="disabled")
+        self._set_exposure_controls_state(False)
         self.exposure_value_label.config(text="-")
 
         self.color_label.config(image="", text="컬러 스트림")
@@ -479,10 +572,12 @@ class RealSenseApp:
             "device": "RealSense",
             "video_file": os.path.basename(self.current_filename),
             "start_time": datetime.datetime.now().isoformat(),
+            "requested_resolution": f"{self.requested_width}x{self.requested_height}",
+            "requested_fps": self.requested_fps,
             "resolution": f"{self.width}x{self.height}",
             "width": self.width,
             "height": self.height,
-            "requested_fps": self.fps,
+            "camera_fps": self.fps,
             "depth_stream_enabled": self.show_depth_var.get(),
             "exposure_changes": [],
         }

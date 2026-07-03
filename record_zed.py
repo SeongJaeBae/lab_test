@@ -171,6 +171,17 @@ class ZedApp:
         self.exposure_value_label = ttk.Label(control_frame, text="-")
         self.exposure_value_label.grid(row=1, column=6, padx=5, pady=(8, 0), sticky="w")
 
+        exposure_btn_frame = ttk.Frame(control_frame)
+        exposure_btn_frame.grid(row=1, column=7, padx=5, pady=(8, 0), sticky="w")
+        self.exposure_nudge_buttons = []
+        for label, delta in [("-10", -10), ("-1", -1), ("+1", 1), ("+10", 10)]:
+            btn = ttk.Button(
+                exposure_btn_frame, text=label, width=4, state="disabled",
+                command=lambda d=delta: self.nudge_exposure(d)
+            )
+            btn.pack(side=tk.LEFT, padx=2)
+            self.exposure_nudge_buttons.append(btn)
+
         # 두번째 줄: 저장 경로 + 녹화 버튼
         save_frame = ttk.Frame(self.root, padding=(10, 0))
         save_frame.pack(side=tk.TOP, fill=tk.X)
@@ -322,6 +333,20 @@ class ZedApp:
             return value
         return result
 
+    def _set_exposure_controls_state(self, enabled):
+        state = "normal" if enabled else "disabled"
+        self.exposure_scale.config(state=state)
+        for btn in self.exposure_nudge_buttons:
+            btn.config(state=state)
+
+    def nudge_exposure(self, delta):
+        if not self.exposure_supported or self.zed is None or self.auto_exposure_var.get():
+            return
+        new_value = self.exposure_var.get() + delta
+        new_value = min(max(new_value, float(self.exposure_scale.cget("from"))), float(self.exposure_scale.cget("to")))
+        self.exposure_var.set(new_value)
+        self.on_exposure_change(new_value)
+
     def _init_exposure_control(self):
         self.exposure_supported = False
         try:
@@ -329,7 +354,7 @@ class ZedApp:
             current_exposure = self._get_camera_setting(sl.VIDEO_SETTINGS.EXPOSURE)
         except Exception:
             self.auto_exposure_check.config(state="disabled")
-            self.exposure_scale.config(state="disabled")
+            self._set_exposure_controls_state(False)
             self.exposure_value_label.config(text="지원 안됨")
             return
 
@@ -342,7 +367,7 @@ class ZedApp:
         self.exposure_value_label.config(text=f"{int(current_exposure)}")
 
         self.auto_exposure_check.config(state="normal")
-        self.exposure_scale.config(state="normal" if not is_auto else "disabled")
+        self._set_exposure_controls_state(not is_auto)
 
     def on_auto_exposure_toggle(self):
         if not self.exposure_supported or self.zed is None:
@@ -355,9 +380,9 @@ class ZedApp:
             return
 
         if is_auto:
-            self.exposure_scale.config(state="disabled")
+            self._set_exposure_controls_state(False)
         else:
-            self.exposure_scale.config(state="normal")
+            self._set_exposure_controls_state(True)
             try:
                 current_exposure = self._get_camera_setting(sl.VIDEO_SETTINGS.EXPOSURE)
                 self._updating_exposure_ui = True
@@ -413,7 +438,7 @@ class ZedApp:
 
         self.exposure_supported = False
         self.auto_exposure_check.config(state="disabled")
-        self.exposure_scale.config(state="disabled")
+        self._set_exposure_controls_state(False)
         self.exposure_value_label.config(text="-")
 
         self.color_label.config(image="", text="컬러(Left) 스트림")
